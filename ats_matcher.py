@@ -90,19 +90,34 @@ DEFAULT_STOPWORDS = {
 
 @dataclass
 class MatchResult:
+    # Normalized unique keywords extracted from the filtered job offer text.
     job_keywords: list[str]
+    # Normalized unique keywords extracted from the resume text.
     resume_keywords: list[str]
+    # Normalized unique multi-word phrases extracted from the filtered job offer text.
     job_phrases: list[str]
+    # Normalized unique multi-word phrases extracted from the resume text.
     resume_phrases: list[str]
+    # Coverage per resume section against all job keywords (0.0 to 1.0 per section).
     section_scores: dict[str, float]
+    # Job keywords considered matched in resume (exact or fuzzy).
     matched_keywords: list[str]
+    # Matched job keywords with exact string equality after normalization.
     exact_matched_keywords: list[str]
+    # Matched job keywords found via fuzzy matching above configured threshold.
     fuzzy_matched_keywords: list[str]
+    # Job phrases considered matched in resume (exact or fuzzy).
     matched_phrases: list[str]
+    # Job keywords not matched in resume.
     missing_keywords: list[str]
+    # Job phrases not matched in resume.
     missing_phrases: list[str]
+    # Keyword-only coverage ratio: matched job keywords / total job keywords.
     coverage_score: float
+    # Combined weighted score for keywords + phrase families.
+    # Phrase contribution is scaled by phrase_weight.
     weighted_score: float
+    # Weighted average of section scores using section_weights.
     total_weighted_section_score: float
     # Phrase match score rewards contiguous multi-word skills more than isolated tokens.
     # It is computed on phrase n-grams, so phrases like "data processing" or
@@ -111,8 +126,12 @@ class MatchResult:
     # Average similarity of the matched job keywords against their best resume match.
     # This is a match-quality signal, not a probability or a relevance score.
     fuzzy_confidence: float
+    # Detected minimum required years of experience from job text, if present.
     required_years: float | None
+    # Resume experience evidence in years, inferred from explicit claims and/or date ranges.
     resume_years_evidence: float
+    # Seniority alignment score: min(resume_years_evidence / required_years, 1.0).
+    # None when required_years is unavailable.
     experience_fit_score: float | None
 
 
