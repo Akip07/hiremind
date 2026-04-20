@@ -92,9 +92,14 @@ class MatchResult:
     job_keywords: list[str]
     resume_keywords: list[str]
     matched_keywords: list[str]
+    exact_matched_keywords: list[str]
+    fuzzy_matched_keywords: list[str]
     missing_keywords: list[str]
     coverage_score: float
     weighted_score: float
+    # Average similarity of the matched job keywords against their best resume match.
+    # This is a match-quality signal, not a probability or a relevance score.
+    fuzzy_confidence: float
 
 
 class ATSMatcher:
@@ -135,6 +140,25 @@ class ATSMatcher:
         similarity = self._token_similarity(job_keyword, resume_keyword)
         return similarity >= self.fuzzy_match_threshold
 
+    def _best_keyword_similarity(
+        self, job_keyword: str, resume_keywords: list[str]
+    ) -> float:
+        best_similarity = 0.0
+
+        for resume_keyword in resume_keywords:
+            if job_keyword == resume_keyword:
+                return 1.0
+
+            if len(job_keyword) < 4 or len(resume_keyword) < 4:
+                continue
+
+            best_similarity = max(
+                best_similarity,
+                self._token_similarity(job_keyword, resume_keyword),
+            )
+
+        return best_similarity
+
     def match(self, resume_text: str, job_text: str) -> MatchResult:
         job_counter = self._keywords_with_weights(job_text)
         resume_counter = self._keywords_with_weights(resume_text)
@@ -142,16 +166,24 @@ class ATSMatcher:
         job_keywords = sorted(job_counter.keys())
         resume_keywords = sorted(resume_counter.keys())
 
-        matched = sorted(
-            {
-                job_keyword
-                for job_keyword in job_keywords
-                if any(
-                    self._keywords_match(job_keyword, resume_keyword)
-                    for resume_keyword in resume_keywords
-                )
-            }
-        )
+        matched = []
+        exact_matched = []
+        fuzzy_matched = []
+
+        for job_keyword in job_keywords:
+            best_similarity = self._best_keyword_similarity(job_keyword, resume_keywords)
+            if best_similarity < self.fuzzy_match_threshold:
+                continue
+
+            matched.append(job_keyword)
+            if best_similarity == 1.0:
+                exact_matched.append(job_keyword)
+            else:
+                fuzzy_matched.append(job_keyword)
+
+        matched = sorted(set(matched))
+        exact_matched = sorted(set(exact_matched))
+        fuzzy_matched = sorted(set(fuzzy_matched))
         missing = sorted(set(job_keywords) - set(matched))
 
         # Coverage: fraction of job keywords that appear in resume.
@@ -164,13 +196,29 @@ class ATSMatcher:
         matched_weight = sum(job_counter[k] for k in matched)
         weighted_score = (matched_weight / total_weight) if total_weight else 0.0
 
+        # Confidence is the mean similarity of each matched job keyword to its closest
+        # resume keyword. Exact matches contribute 1.0; fuzzy matches contribute a value
+        # between the threshold and 1.0.
+        matched_confidences = [
+            self._best_keyword_similarity(job_keyword, resume_keywords)
+            for job_keyword in matched
+        ]
+        fuzzy_confidence = (
+            sum(matched_confidences) / len(matched_confidences)
+            if matched_confidences
+            else 0.0
+        )
+
         return MatchResult(
             job_keywords=job_keywords,
             resume_keywords=resume_keywords,
             matched_keywords=matched,
+            exact_matched_keywords=exact_matched,
+            fuzzy_matched_keywords=fuzzy_matched,
             missing_keywords=missing,
             coverage_score=coverage_score,
             weighted_score=weighted_score,
+            fuzzy_confidence=fuzzy_confidence,
         )
 
 
@@ -207,6 +255,7 @@ def run_cli() -> None:
     print("=== ATS Keyword Matching Result ===")
     print(f"Coverage score: {_format_percent(result.coverage_score)}")
     print(f"Weighted score: {_format_percent(result.weighted_score)}")
+    print(f"Fuzzy confidence: {_format_percent(result.fuzzy_confidence)}")
     print()
 
     print(f"Job keywords ({len(result.job_keywords)}):")
@@ -215,6 +264,22 @@ def run_cli() -> None:
 
     print(f"Matched keywords ({len(result.matched_keywords)}):")
     print(", ".join(result.matched_keywords) if result.matched_keywords else "None")
+    print()
+
+    print(f"Exact matched keywords ({len(result.exact_matched_keywords)}):")
+    print(
+        ", ".join(result.exact_matched_keywords)
+        if result.exact_matched_keywords
+        else "None"
+    )
+    print()
+
+    print(f"Fuzzy matched keywords ({len(result.fuzzy_matched_keywords)}):")
+    print(
+        ", ".join(result.fuzzy_matched_keywords)
+        if result.fuzzy_matched_keywords
+        else "None"
+    )
     print()
 
     print(f"Missing keywords ({len(result.missing_keywords)}):")
