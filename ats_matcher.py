@@ -91,12 +91,22 @@ DEFAULT_STOPWORDS = {
 class MatchResult:
     job_keywords: list[str]
     resume_keywords: list[str]
+    job_phrases: list[str]
+    resume_phrases: list[str]
+    section_scores: dict[str, float]
     matched_keywords: list[str]
     exact_matched_keywords: list[str]
     fuzzy_matched_keywords: list[str]
+    matched_phrases: list[str]
     missing_keywords: list[str]
+    missing_phrases: list[str]
     coverage_score: float
     weighted_score: float
+    total_weighted_section_score: float
+    # Phrase match score rewards contiguous multi-word skills more than isolated tokens.
+    # It is computed on phrase n-grams, so phrases like "data processing" or
+    # "transaction monitoring" can contribute more than single-word matches.
+    phrase_match_score: float
     # Average similarity of the matched job keywords against their best resume match.
     # This is a match-quality signal, not a probability or a relevance score.
     fuzzy_confidence: float
@@ -108,12 +118,65 @@ class ATSMatcher:
         stopwords: Iterable[str] | None = None,
         min_token_length: int = 2,
         fuzzy_match_threshold: float = 0.84,
+        phrase_lengths: Iterable[int] | None = None,
+        phrase_weight: float = 2.0,
+        section_weights: dict[str, float] | None = None,
     ):
         self.stopwords = set(stopwords or DEFAULT_STOPWORDS)
         self.min_token_length = min_token_length
         self.fuzzy_match_threshold = fuzzy_match_threshold
+        self.phrase_lengths = tuple(phrase_lengths or (2, 3))
+        self.phrase_weight = phrase_weight
+        self.section_weights = section_weights or {
+            "Skills": 0.5,
+            "Work Experience": 0.35,
+            "Education": 0.15,
+        }
+        self.ignored_job_sections = {
+            "we offer you",
+            "what we have",
+            "about us",
+        }
+        self.job_section_headings = {
+            "what will you do",
+            "your tasks",
+            "your skills",
+            "experience in",
+            "nice to have",
+            "we offer you",
+            "what we have",
+            "about us",
+        }
+
+    def _normalize_heading_text(self, heading: str) -> str:
+        lowered = heading.strip().lower()
+        lowered = re.sub(r"[^a-z0-9 ]+", "", lowered)
+        lowered = re.sub(r"\s+", " ", lowered).strip()
+        return lowered
+
+    def _remove_ignored_job_sections(self, text: str) -> str:
+        # Ignore employer-info sections that are usually not candidate requirements.
+        kept_lines: list[str] = []
+        in_ignored_section = False
+
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            normalized_heading = self._normalize_heading_text(line.rstrip(":"))
+
+            if normalized_heading in self.ignored_job_sections:
+                in_ignored_section = True
+                continue
+
+            if normalized_heading in self.job_section_headings and normalized_heading not in self.ignored_job_sections:
+                in_ignored_section = False
+
+            if not in_ignored_section:
+                kept_lines.append(raw_line)
+
+        return "\n".join(kept_lines)
 
     def _tokenize(self, text: str) -> list[str]:
+        # Normalize text into ATS-friendly tokens.
         # Keep tokens like c++, c#, node.js, react.js as single tokens where possible.
         lowered = text.lower()
         raw_tokens = re.findall(r"[a-z0-9]+(?:[.+#-][a-z0-9]+)*", lowered)
@@ -126,6 +189,62 @@ class ATSMatcher:
     def _keywords_with_weights(self, text: str) -> Counter[str]:
         tokens = self._tokenize(text)
         return Counter(tokens)
+
+    def _phrase_ngrams(self, tokens: list[str]) -> Counter[str]:
+        # Build contiguous multi-word phrases (n-grams) for phrase-level matching.
+        phrases: Counter[str] = Counter()
+
+        for phrase_length in self.phrase_lengths:
+            if phrase_length < 2 or len(tokens) < phrase_length:
+                continue
+
+            for index in range(len(tokens) - phrase_length + 1):
+                phrase = " ".join(tokens[index : index + phrase_length])
+                phrases[phrase] += 1
+
+        return phrases
+
+    def _phrases_with_weights(self, text: str) -> Counter[str]:
+        tokens = self._tokenize(text)
+        return self._phrase_ngrams(tokens)
+
+    def _extract_sections(self, text: str) -> dict[str, str]:
+        # Parse common resume headings and capture text for the scored sections.
+        known_headings = {
+            "profile": None,
+            "languages": None,
+            "skills": "Skills",
+            "interests": None,
+            "work experience": "Work Experience",
+            "education": "Education",
+            "certificates": None,
+        }
+
+        sections = {section_name: [] for section_name in self.section_weights}
+        current_section: str | None = None
+
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            normalized = line.rstrip(":").lower()
+
+            if normalized in known_headings:
+                current_section = known_headings[normalized]
+                continue
+
+            if current_section in sections and line:
+                sections[current_section].append(line)
+
+        return {section: "\n".join(lines) for section, lines in sections.items()}
+
+    def _phrase_length(self, phrase: str) -> int:
+        return len(phrase.split())
+
+    def _phrase_family_key(self, phrase: str) -> str:
+        # Group similar phrase variants by their leading concept tokens.
+        tokens = phrase.split()
+        if len(tokens) >= 2:
+            return " ".join(tokens[:2])
+        return phrase
 
     def _token_similarity(self, left: str, right: str) -> float:
         return SequenceMatcher(None, left, right).ratio()
@@ -143,6 +262,7 @@ class ATSMatcher:
     def _best_keyword_similarity(
         self, job_keyword: str, resume_keywords: list[str]
     ) -> float:
+        # Use the best available resume token as the representative similarity.
         best_similarity = 0.0
 
         for resume_keyword in resume_keywords:
@@ -159,17 +279,41 @@ class ATSMatcher:
 
         return best_similarity
 
+    def _best_phrase_similarity(self, job_phrase: str, resume_phrases: list[str]) -> float:
+        # Phrase matching uses the same best-candidate strategy as token matching.
+        best_similarity = 0.0
+
+        for resume_phrase in resume_phrases:
+            if job_phrase == resume_phrase:
+                return 1.0
+
+            best_similarity = max(
+                best_similarity,
+                self._token_similarity(job_phrase, resume_phrase),
+            )
+
+        return best_similarity
+
     def match(self, resume_text: str, job_text: str) -> MatchResult:
-        job_counter = self._keywords_with_weights(job_text)
+        # Create token and phrase inventories for both documents.
+        filtered_job_text = self._remove_ignored_job_sections(job_text)
+
+        job_counter = self._keywords_with_weights(filtered_job_text)
         resume_counter = self._keywords_with_weights(resume_text)
+        job_phrase_counter = self._phrases_with_weights(filtered_job_text)
+        resume_phrase_counter = self._phrases_with_weights(resume_text)
+        resume_sections = self._extract_sections(resume_text)
 
         job_keywords = sorted(job_counter.keys())
         resume_keywords = sorted(resume_counter.keys())
+        job_phrases = sorted(job_phrase_counter.keys())
+        resume_phrases = sorted(resume_phrase_counter.keys())
 
         matched = []
         exact_matched = []
         fuzzy_matched = []
 
+        # Classify job keywords into exact/fuzzy matches using the configured threshold.
         for job_keyword in job_keywords:
             best_similarity = self._best_keyword_similarity(job_keyword, resume_keywords)
             if best_similarity < self.fuzzy_match_threshold:
@@ -186,6 +330,42 @@ class ATSMatcher:
         fuzzy_matched = sorted(set(fuzzy_matched))
         missing = sorted(set(job_keywords) - set(matched))
 
+        matched_phrases = []
+        # Track phrase-level coverage separately from single-token keyword coverage.
+        for job_phrase in job_phrases:
+            if self._best_phrase_similarity(job_phrase, resume_phrases) >= self.fuzzy_match_threshold:
+                matched_phrases.append(job_phrase)
+
+        matched_phrases = sorted(set(matched_phrases))
+        missing_phrases = sorted(set(job_phrases) - set(matched_phrases))
+
+        section_scores: dict[str, float] = {}
+        # Score each resume section against all job keywords, then combine by weights.
+        for section_name, section_text in resume_sections.items():
+            section_keywords = sorted(self._keywords_with_weights(section_text).keys())
+            section_matches = sum(
+                1
+                for job_keyword in job_keywords
+                if any(
+                    self._keywords_match(job_keyword, section_keyword)
+                    for section_keyword in section_keywords
+                )
+            )
+            section_scores[section_name] = (
+                section_matches / len(job_keywords) if job_keywords else 0.0
+            )
+
+        total_section_weight = sum(self.section_weights.values())
+        total_weighted_section_score = (
+            sum(
+                self.section_weights[section_name] * section_scores.get(section_name, 0.0)
+                for section_name in self.section_weights
+            )
+            / total_section_weight
+            if total_section_weight
+            else 0.0
+        )
+
         # Coverage: fraction of job keywords that appear in resume.
         coverage_score = (
             len(matched) / len(job_keywords) if job_keywords else 0.0
@@ -194,7 +374,40 @@ class ATSMatcher:
         # Weighted score: how much job keyword frequency is covered in resume.
         total_weight = sum(job_counter.values())
         matched_weight = sum(job_counter[k] for k in matched)
-        weighted_score = (matched_weight / total_weight) if total_weight else 0.0
+        phrase_families: dict[str, list[str]] = {}
+        for phrase in job_phrases:
+            family_key = self._phrase_family_key(phrase)
+            phrase_families.setdefault(family_key, []).append(phrase)
+
+        matched_phrase_families = {
+            self._phrase_family_key(phrase) for phrase in matched_phrases
+        }
+
+        # Score phrase concepts once per family so many similar variants do not
+        # over-penalize the resume. Longer phrases still carry more weight.
+        family_weights = {
+            family_key: max(self._phrase_length(phrase) for phrase in family_phrases)
+            for family_key, family_phrases in phrase_families.items()
+        }
+        total_phrase_weight = sum(family_weights.values())
+        matched_phrase_weight = sum(
+            family_weights[family_key] for family_key in matched_phrase_families
+        )
+        weighted_score = (
+            (matched_weight + (self.phrase_weight * matched_phrase_weight))
+            / (total_weight + (self.phrase_weight * total_phrase_weight))
+            if (total_weight + (self.phrase_weight * total_phrase_weight))
+            else 0.0
+        )
+
+        # Phrase match score is separate so you can see how well the resume covers
+        # multi-word skills without mixing it into the single-token keyword score.
+        # Longer phrases contribute more than shorter ones.
+        total_phrase_units = total_phrase_weight
+        matched_phrase_units = matched_phrase_weight
+        phrase_match_score = (
+            matched_phrase_units / total_phrase_units if total_phrase_units else 0.0
+        )
 
         # Confidence is the mean similarity of each matched job keyword to its closest
         # resume keyword. Exact matches contribute 1.0; fuzzy matches contribute a value
@@ -212,12 +425,19 @@ class ATSMatcher:
         return MatchResult(
             job_keywords=job_keywords,
             resume_keywords=resume_keywords,
+            job_phrases=job_phrases,
+            resume_phrases=resume_phrases,
+            section_scores=section_scores,
             matched_keywords=matched,
             exact_matched_keywords=exact_matched,
             fuzzy_matched_keywords=fuzzy_matched,
+            matched_phrases=matched_phrases,
             missing_keywords=missing,
+            missing_phrases=missing_phrases,
             coverage_score=coverage_score,
             weighted_score=weighted_score,
+            total_weighted_section_score=total_weighted_section_score,
+            phrase_match_score=phrase_match_score,
             fuzzy_confidence=fuzzy_confidence,
         )
 
@@ -255,7 +475,16 @@ def run_cli() -> None:
     print("=== ATS Keyword Matching Result ===")
     print(f"Coverage score: {_format_percent(result.coverage_score)}")
     print(f"Weighted score: {_format_percent(result.weighted_score)}")
+    print(
+        f"Total weighted section score: {_format_percent(result.total_weighted_section_score)}"
+    )
+    print(f"Phrase match score: {_format_percent(result.phrase_match_score)}")
     print(f"Fuzzy confidence: {_format_percent(result.fuzzy_confidence)}")
+    print()
+
+    print("Section scores:")
+    for section_name, score in result.section_scores.items():
+        print(f"  {section_name}: {_format_percent(score)}")
     print()
 
     print(f"Job keywords ({len(result.job_keywords)}):")
@@ -282,8 +511,16 @@ def run_cli() -> None:
     )
     print()
 
+    print(f"Matched phrases ({len(result.matched_phrases)}):")
+    print(", ".join(result.matched_phrases) if result.matched_phrases else "None")
+    print()
+
     print(f"Missing keywords ({len(result.missing_keywords)}):")
     print(", ".join(result.missing_keywords) if result.missing_keywords else "None")
+    print()
+
+    print(f"Missing phrases ({len(result.missing_phrases)}):")
+    print(", ".join(result.missing_phrases) if result.missing_phrases else "None")
 
 
 if __name__ == "__main__":
