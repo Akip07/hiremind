@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import re
+from datetime import date
 from difflib import SequenceMatcher
 from collections import Counter
 from dataclasses import dataclass
@@ -110,6 +111,9 @@ class MatchResult:
     # Average similarity of the matched job keywords against their best resume match.
     # This is a match-quality signal, not a probability or a relevance score.
     fuzzy_confidence: float
+    required_years: float | None
+    resume_years_evidence: float
+    experience_fit_score: float | None
 
 
 class ATSMatcher:
@@ -294,6 +298,95 @@ class ATSMatcher:
 
         return best_similarity
 
+    def _extract_required_years(self, text: str) -> float | None:
+        normalized = text.lower().replace("–", "-").replace("—", "-")
+        patterns = [
+            r"(?:minimum|min\.?|at\s+least|over|more\s+than)\s*(\d+(?:\.\d+)?)\s*(?:-\s*\d+(?:\.\d+)?)?\s*\+?\s*years?",
+            r"(\d+(?:\.\d+)?)\s*(?:-\s*\d+(?:\.\d+)?)?\s*\+?\s*years?\s+of\s+(?:commercial\s+)?experience",
+            r"(\d+(?:\.\d+)?)\s*\+?\s*years?(?:\s+of)?\s+experience",
+        ]
+
+        detected_requirements: list[float] = []
+        for pattern in patterns:
+            for match in re.finditer(pattern, normalized):
+                detected_requirements.append(float(match.group(1)))
+
+        if not detected_requirements:
+            return None
+
+        return max(detected_requirements)
+
+    def _sum_work_date_range_years(self, work_experience_text: str) -> float:
+        # Estimate experience from work date intervals like 07/2024 - Present.
+        ranges: list[tuple[int, int]] = []
+        today = date.today()
+        current_month_index = (today.year * 12) + (today.month - 1)
+
+        date_pattern = re.compile(
+            r"(\d{1,2})/(\d{4})\s*[–—-]\s*(?:(\d{1,2})/(\d{4})|(present))",
+            re.IGNORECASE,
+        )
+
+        for match in date_pattern.finditer(work_experience_text):
+            start_month = int(match.group(1))
+            start_year = int(match.group(2))
+            end_month_text = match.group(3)
+            end_year_text = match.group(4)
+            is_present = bool(match.group(5))
+
+            if not (1 <= start_month <= 12):
+                continue
+
+            start_index = (start_year * 12) + (start_month - 1)
+            if is_present:
+                end_index_inclusive = current_month_index
+            else:
+                end_month = int(end_month_text)
+                end_year = int(end_year_text)
+                if not (1 <= end_month <= 12):
+                    continue
+                end_index_inclusive = (end_year * 12) + (end_month - 1)
+
+            if end_index_inclusive < start_index:
+                continue
+
+            ranges.append((start_index, end_index_inclusive + 1))
+
+        if not ranges:
+            return 0.0
+
+        ranges.sort()
+        merged_ranges: list[tuple[int, int]] = []
+        for start_index, end_exclusive in ranges:
+            if not merged_ranges or start_index > merged_ranges[-1][1]:
+                merged_ranges.append((start_index, end_exclusive))
+            else:
+                merged_ranges[-1] = (
+                    merged_ranges[-1][0],
+                    max(merged_ranges[-1][1], end_exclusive),
+                )
+
+        total_months = sum(end_exclusive - start_index for start_index, end_exclusive in merged_ranges)
+        return total_months / 12.0
+
+    def _extract_resume_years_evidence(
+        self, resume_text: str, resume_sections: dict[str, str]
+    ) -> float:
+        normalized = resume_text.lower().replace("–", "-").replace("—", "-")
+        explicit_year_mentions = [
+            float(match.group(1))
+            for match in re.finditer(
+                r"(\d+(?:\.\d+)?)\s*\+?\s*years?(?:\s+of)?\s+experience",
+                normalized,
+            )
+        ]
+        max_explicit_years = max(explicit_year_mentions) if explicit_year_mentions else 0.0
+
+        work_experience_text = resume_sections.get("Work Experience", "")
+        estimated_work_years = self._sum_work_date_range_years(work_experience_text)
+
+        return max(max_explicit_years, estimated_work_years)
+
     def match(self, resume_text: str, job_text: str) -> MatchResult:
         # Create token and phrase inventories for both documents.
         filtered_job_text = self._remove_ignored_job_sections(job_text)
@@ -303,6 +396,17 @@ class ATSMatcher:
         job_phrase_counter = self._phrases_with_weights(filtered_job_text)
         resume_phrase_counter = self._phrases_with_weights(resume_text)
         resume_sections = self._extract_sections(resume_text)
+
+        required_years = self._extract_required_years(filtered_job_text)
+        resume_years_evidence = self._extract_resume_years_evidence(
+            resume_text,
+            resume_sections,
+        )
+        experience_fit_score = (
+            min(resume_years_evidence / required_years, 1.0)
+            if required_years and required_years > 0
+            else None
+        )
 
         job_keywords = sorted(job_counter.keys())
         resume_keywords = sorted(resume_counter.keys())
@@ -439,6 +543,9 @@ class ATSMatcher:
             total_weighted_section_score=total_weighted_section_score,
             phrase_match_score=phrase_match_score,
             fuzzy_confidence=fuzzy_confidence,
+            required_years=required_years,
+            resume_years_evidence=resume_years_evidence,
+            experience_fit_score=experience_fit_score,
         )
 
 
@@ -480,6 +587,17 @@ def run_cli() -> None:
     )
     print(f"Phrase match score: {_format_percent(result.phrase_match_score)}")
     print(f"Fuzzy confidence: {_format_percent(result.fuzzy_confidence)}")
+    print(
+        "Required years of experience: "
+        f"{result.required_years:.1f}" if result.required_years is not None else "Required years of experience: N/A"
+    )
+    print(f"Resume years evidence: {result.resume_years_evidence:.1f}")
+    print(
+        "Experience-fit score: "
+        f"{_format_percent(result.experience_fit_score)}"
+        if result.experience_fit_score is not None
+        else "Experience-fit score: N/A"
+    )
     print()
 
     print("Section scores:")
