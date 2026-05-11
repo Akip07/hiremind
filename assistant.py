@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Orchestrate ATS matching and local LLM summarization."""
+"""Orchestrate ATS matching and LLM summarization."""
 
 from __future__ import annotations
 
@@ -8,17 +8,16 @@ import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
-from urllib import error, request
 import logging
 from key import set_google_api_key # remove if you're pulling the project from github
+from llm_interface import Gemini
 
 from ats_matcher import ATSMatcher
 
 logger = logging.getLogger(__name__)
 
 
-DEFAULT_OLLAMA_URL = "http://localhost:11434/api/generate"
-DEFAULT_MODEL = "llama3:8b"
+DEFAULT_MODEL = "gemini-3-flash-preview"
 
 
 def read_text_file(file_path: str | Path) -> str:
@@ -32,14 +31,14 @@ def build_summary_prompt(
 	offer_text: str,
 	metrics: dict[str, Any],
 ) -> str:
-	"""Build the prompt sent to the local LLM."""
+	"""Build the prompt sent to the LLM."""
 
 	metrics_json = json.dumps(metrics, indent=2, ensure_ascii=False)
 	return (
 		"You are an ATS reviewer designed to help candidates. Use only the provided resume, job offer, and metrics. "
 		"Do not invent qualifications or requirements that are not present in the input. "
 		"\n\n"
-		"Write a single short paragraph covering overall fit, strengths, and gaps. "
+		"Write a single paragraph covering overall fit, strengths, and gaps. "
 		"Do not use headings, lists, or bullet points. "
 		"Do not include any metric values or numbers from the metrics. "
 		"Do not mention metric names directly.\n\n"
@@ -120,43 +119,17 @@ def _violates_response_rules(text: str) -> bool:
 	)
 
 
-def summarize_with_ollama(
+
+def summarize_with_google(
 	prompt: str,
 	model: str = DEFAULT_MODEL,
-	ollama_url: str = DEFAULT_OLLAMA_URL,
 ) -> str:
-	"""Send a prompt to a local Ollama instance and return plain text response."""
+	"""Send a prompt to a Google model and return plain text response."""
 
 	def _send(prompt_text: str) -> str:
-		payload = json.dumps(
-			{
-				"model": model,
-				"prompt": prompt_text,
-				"stream": False,
-			}
-		).encode("utf-8")
-
-		http_request = request.Request(
-			ollama_url,
-			data=payload,
-			headers={"Content-Type": "application/json"},
-			method="POST",
-		)
-		logger.info("Sending request to Ollama")
-		try:
-			with request.urlopen(http_request) as response:
-				response_payload = json.loads(response.read().decode("utf-8"))
-		except error.URLError as exc:
-			raise RuntimeError(
-				"Failed to contact Ollama. Make sure the Ollama server is running "
-				f"and accessible at {ollama_url}."
-			) from exc
-
-		generated_text = response_payload.get("response", "")
-		if not generated_text:
-			raise RuntimeError("Ollama returned an empty response.")
-
-		return generated_text.strip()
+		logger.info("Sending request to Google model")
+		request = Gemini(api_connection_url=model, llm_prompt=prompt_text)
+		return request.call_llm()
 
 	initial_response = _send(prompt)
 	if not _violates_response_rules(initial_response):
@@ -182,9 +155,8 @@ def analyze_resume_and_offer(
 	resume_file: str | Path,
 	offer_file: str | Path,
 	model: str = DEFAULT_MODEL,
-	ollama_url: str = DEFAULT_OLLAMA_URL,
 ) -> tuple[dict[str, Any], str]:
-	"""Run ATS matching on two text files and summarize the result with Ollama."""
+	"""Run ATS matching on two text files and summarize the result with Google."""
 	
 	logger.info('Reading files')
 	resume_text = read_text_file(resume_file)
@@ -199,7 +171,7 @@ def analyze_resume_and_offer(
 	logger.info('Building prompt')
 	prompt = build_summary_prompt(resume_text, offer_text, metrics)
 	logger.info('Running LLM summarization')
-	summary = summarize_with_ollama(prompt, model=model, ollama_url=ollama_url)
+	summary = summarize_with_google(prompt, model=model)
 	return metrics, summary
 
 
@@ -211,13 +183,11 @@ def main() -> None:
 	resume_file = "resume.txt"
 	offer_file = "offer.txt"
 	model = DEFAULT_MODEL
-	ollama_url = DEFAULT_OLLAMA_URL
 
 	metrics, summary = analyze_resume_and_offer(
 		resume_file,
 		offer_file,
 		model=model,
-		ollama_url=ollama_url,
 	)
 
 	response_path = Path("response.txt")
@@ -225,5 +195,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-	set_google_api_key()
+	try:
+		set_google_api_key()
+	except Exception as exc:
+		logger.error("set_google_api_key is a placeholder function. Please set your Google API key in the environment variable GOOGLE_API_KEY before running.")
+		raise exc
 	main()
