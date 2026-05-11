@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib import error, request
 import logging
+from key import set_google_api_key # remove if you're pulling the project from github
 
 from ats_matcher import ATSMatcher
 
@@ -224,4 +225,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+	set_google_api_key()
 	main()
