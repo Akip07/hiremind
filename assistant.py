@@ -9,7 +9,6 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 import logging
-from key import set_google_api_key # remove if you're pulling the project from github
 from llm_interface import Gemini
 
 from ats_matcher import ATSMatcher
